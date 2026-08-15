@@ -33,6 +33,7 @@ import com.slavabarkov.tidy.data.ImageEmbeddingDatabase
 import com.slavabarkov.tidy.data.ImageEmbeddingRepository
 import com.slavabarkov.tidy.index.IndexingForegroundService
 import com.slavabarkov.tidy.ocr.OcrEngine
+import com.slavabarkov.tidy.ocr.OcrLanguageResolver
 import com.slavabarkov.tidy.ocr.OcrPolicy
 import com.slavabarkov.tidy.ocr.TesseractOcrEngine
 import com.slavabarkov.tidy.allocateModelInputBuffer
@@ -386,6 +387,7 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
         indexingRunId += 1
         val runId = indexingRunId
         val application = getApplication<Application>()
+        val ocrLanguageConfig = OcrLanguageResolver.forSystemLocale()
         try {
             ContextCompat.startForegroundService(application, indexingServiceIntent)
         } catch (error: Exception) {
@@ -552,10 +554,14 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                                 val cachedVisualIsCurrent = cached?.date == row.date &&
                                     cached.visualVersion == VISUAL_VERSION &&
                                     cached.embedding.size == EMBEDDING_DIMENSION
-                                val cachedOcrIsCurrent = cachedVisualIsCurrent &&
-                                    cached?.ocrVersion == OCR_VERSION && cached.ocrText != null
+                                val cachedOcrIsCurrent = cachedVisualIsCurrent && row.shouldOcr &&
+                                    cached?.ocrVersion == OCR_VERSION &&
+                                    cached.ocrLanguage == ocrLanguageConfig.cacheKey &&
+                                    cached.ocrText != null
+                                val cachedNonOcrIsCurrent = cachedVisualIsCurrent &&
+                                    !row.shouldOcr && cached?.ocrText.isNullOrBlank()
 
-                                if (cachedVisualIsCurrent && (!row.shouldOcr || cachedOcrIsCurrent)) {
+                                if (cachedOcrIsCurrent || cachedNonOcrIsCurrent) {
                                     perf.dbHits += 1
                                     appendRecord(cached!!)
                                     continue
@@ -572,7 +578,8 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                                         perf.decodeNs += (perf.nowNs() - ocrDecodeStart)
                                         try {
                                             val engine = ocrEngine ?: try {
-                                                TesseractOcrEngine(application).also { ocrEngine = it }
+                                                TesseractOcrEngine(application, ocrLanguageConfig)
+                                                    .also { ocrEngine = it }
                                             } catch (error: Exception) {
                                                 ocrInitializationError = error
                                                 throw error
@@ -591,7 +598,7 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                                         null
                                     }
                                 } else {
-                                    cached?.ocrText ?: ""
+                                    ""
                                 }
 
                                 val embedding = if (cachedVisualIsCurrent) {
@@ -642,7 +649,9 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                                     date = row.date,
                                     embedding = embedding,
                                     ocrText = ocrText,
-                                    ocrVersion = if (row.shouldOcr) OCR_VERSION else cached?.ocrVersion ?: 0,
+                                    ocrLanguage =
+                                        if (row.shouldOcr) ocrLanguageConfig.cacheKey else null,
+                                    ocrVersion = if (row.shouldOcr) OCR_VERSION else 0,
                                     visualVersion = VISUAL_VERSION,
                                 )
                                 toInsert.add(updated)

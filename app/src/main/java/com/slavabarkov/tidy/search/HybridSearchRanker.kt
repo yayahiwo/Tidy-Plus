@@ -91,10 +91,25 @@ object HybridSearchRanker {
         }
         val normalizedOcr = normalize(rawOcrText)
         if (" $normalizedOcr ".contains(" $normalizedQuery ")) return 1f
+        if (usesNonDelimitedScript(normalizedQuery) && normalizedOcr.contains(normalizedQuery)) {
+            return 1f
+        }
 
         val ocrTokens = tokens(normalizedOcr)
         val matched = queryTokens.count { it in ocrTokens }
         return if (matched == 0) 0f else PARTIAL_MATCH_WEIGHT * matched / queryTokens.size
+    }
+
+    private fun usesNonDelimitedScript(value: String): Boolean = value.any { character ->
+        when (Character.UnicodeScript.of(character.code)) {
+            Character.UnicodeScript.HAN,
+            Character.UnicodeScript.HIRAGANA,
+            Character.UnicodeScript.KATAKANA,
+            Character.UnicodeScript.HANGUL,
+            Character.UnicodeScript.THAI,
+            Character.UnicodeScript.MYANMAR -> true
+            else -> false
+        }
     }
 
     private fun rankScored(scored: List<ScoredImage>): List<Long> {
@@ -124,7 +139,7 @@ object HybridSearchRanker {
         val ocrScore: Float,
     )
 
-    private val NON_ALPHANUMERIC = Regex("[^\\p{L}\\p{N}]+")
+    private val NON_ALPHANUMERIC = Regex("[^\\p{L}\\p{M}\\p{N}]+")
     private val MULTIPLE_SPACES = Regex("\\s+")
     private const val VISUAL_WEIGHT = 0.35f
     private const val OCR_WEIGHT = 0.65f

@@ -26,7 +26,7 @@
 <li> Updated Gradle config so the project builds with AGP’s Java 17+ requirement without hard-coding one developer’s JDK path.</li>
 <li> Added Find near-duplicates tool.</li>
 <li> Added library Stats display.</li>
-<li> Added fully local English OCR for screenshot and Download images using bundled Tesseract data.</li>
+<li> Added fully local OCR for screenshot and Download images using bundled Tesseract data. English plus one supported model selected from Android’s primary system locale are loaded automatically; unsupported locales fall back to English.</li>
 <li> Added hybrid OCR + CLIP text search while preserving CLIP-only image-to-image search.</li>
 <li> Added foreground background-indexing support with an ongoing Android notification.</li>
 </ul>

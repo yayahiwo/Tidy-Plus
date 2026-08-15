@@ -16,6 +16,7 @@ data class ImageEmbedding(
     val date: Long,
     val embedding: FloatArray,
     val ocrText: String? = null,
+    val ocrLanguage: String? = null,
     val ocrVersion: Int = 0,
     val visualVersion: Int = 1,
 )

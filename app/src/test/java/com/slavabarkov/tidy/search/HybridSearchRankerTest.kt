@@ -83,6 +83,24 @@ class HybridSearchRankerTest {
     }
 
     @Test
+    fun normalizationPreservesCombiningMarks() {
+        assertEquals("हिंदी भाषा", HybridSearchRanker.normalize("हिंदी—भाषा"))
+        assertEquals("ภาษาไทย", HybridSearchRanker.normalize("ภาษาไทย"))
+    }
+
+    @Test
+    fun matchesQueriesInsideScriptsThatDoNotConsistentlyUseSpaces() {
+        assertEquals(
+            1f,
+            HybridSearchRanker.scoreOcr("永恒轮回", setOf("永恒轮回"), "关于永恒轮回的哲学"),
+        )
+        assertEquals(
+            1f,
+            HybridSearchRanker.scoreOcr("ภาษาไทย", setOf("ภาษาไทย"), "ค้นหาข้อความภาษาไทยได้"),
+        )
+    }
+
+    @Test
     fun partialTokenCoverageGetsAUsefulScore() {
         val score = HybridSearchRanker.scoreOcr(
             normalizedQuery = "nietzsche ressentiment morality",

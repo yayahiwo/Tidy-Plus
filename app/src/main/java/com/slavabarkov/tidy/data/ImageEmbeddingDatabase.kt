@@ -14,7 +14,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import java.lang.reflect.Type
 
-@Database(entities = [ImageEmbedding::class], version = 3, exportSchema = false)
+@Database(entities = [ImageEmbedding::class], version = 4, exportSchema = false)
 abstract class ImageEmbeddingDatabase : RoomDatabase() {
     abstract fun imageEmbeddingDao(): ImageEmbeddingDao
 
@@ -167,6 +167,12 @@ abstract class ImageEmbeddingDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE image_embeddings ADD COLUMN ocrLanguage TEXT")
+            }
+        }
+
         @Volatile
         private var INSTANCE: ImageEmbeddingDatabase? = null
 
@@ -179,7 +185,7 @@ abstract class ImageEmbeddingDatabase : RoomDatabase() {
                     ImageEmbeddingDatabase::class.java,
                     "image_embedding_database"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                 INSTANCE = instance
                 return instance
