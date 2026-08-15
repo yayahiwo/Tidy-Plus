@@ -21,11 +21,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ScaleGestureDetector
 import android.graphics.Rect
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.AutoCompleteTextView
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
@@ -1403,27 +1405,50 @@ class SearchFragment : Fragment() {
                     isEnabled = qnnAvailable
                     isChecked = qnnAvailable && prefs.getBoolean(TidySettings.KEY_INDEX_USE_QNN, false)
                 }
+                val density = resources.displayMetrics.density
+                val listHeight = ((items.size * 48 * density).roundToInt())
+                    .coerceAtMost((resources.displayMetrics.heightPixels * 0.45f).roundToInt())
+                    .coerceAtLeast((56 * density).roundToInt())
+                val folderList = ListView(requireContext()).apply {
+                    choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                    adapter = ArrayAdapter(
+                        requireContext(),
+                        android.R.layout.simple_list_item_multiple_choice,
+                        items,
+                    )
+                    checked.indices.forEach { index -> setItemChecked(index, checked[index]) }
+                    setOnItemClickListener { _, _, which, _ ->
+                        checked[which] = isItemChecked(which)
+                        if (which == 0 && checked[0]) {
+                            for (i in 1 until checked.size) {
+                                checked[i] = false
+                                setItemChecked(i, false)
+                            }
+                        } else if (which > 0 && checked[which]) {
+                            checked[0] = false
+                            setItemChecked(0, false)
+                        }
+                    }
+                }
                 val optionsView = LinearLayout(requireContext()).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(48, 16, 48, 0)
-                    addView(useQnnCheckbox)
+                    addView(
+                        folderList,
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            listHeight,
+                        ),
+                    )
+                    if (qnnAvailable) {
+                        setPadding(0, 0, 0, (8 * density).roundToInt())
+                        addView(useQnnCheckbox)
+                    }
                 }
 
                 MaterialAlertDialogBuilder(requireContext())
                     .setTitle("Folders to index")
-                    .setMultiChoiceItems(items.toTypedArray(), checked) { _, which, isChecked ->
-                        if (which == 0) {
-                            if (isChecked) {
-                                for (i in 1 until checked.size) checked[i] = false
-                            }
-                            checked[0] = isChecked
-                        } else {
-                            checked[which] = isChecked
-                            if (isChecked) checked[0] = false
-                        }
-                    }
                     .setView(optionsView)
-                    .setPositiveButton("OK") { _, _ ->
+                    .setPositiveButton("Start indexing") { _, _ ->
                         val selected = buckets
                             .filterIndexed { idx, _ -> checked[idx + 1] }
                             .map { it.first.toString() }
