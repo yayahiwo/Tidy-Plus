@@ -14,5 +14,9 @@ data class ImageEmbedding(
     @PrimaryKey(autoGenerate = false)
     val id: Long,
     val date: Long,
-    val embedding: FloatArray
+    val embedding: FloatArray,
+    val ocrText: String? = null,
+    val ocrLanguage: String? = null,
+    val ocrVersion: Int = 0,
+    val visualVersion: Int = 1,
 )

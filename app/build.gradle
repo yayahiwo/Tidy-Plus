@@ -99,5 +99,6 @@ dependencies {
     } else {
         implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.14.0'
     }
+    implementation 'cz.adaptech.tesseract4android:tesseract4android:4.9.0'
     implementation 'com.github.chrisbanes:PhotoView:2.3.0'
 }

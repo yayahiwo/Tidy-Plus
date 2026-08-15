@@ -1,0 +1,38 @@
+# Bundled OCR models
+
+All models come from `tesseract-ocr/tessdata_fast` revision `87416418657359cb625c412a48b6e1d6d41c29bd`.
+
+| Model | Bytes | SHA-256 |
+|---|---:|---|
+| `ara.traineddata` | 1432056 | `e3206d3dc87fd50c24a0fb9f01838615911d25168f4e64415244b67d2bb3e729` |
+| `ben.traineddata` | 855841 | `31163084c279aaebd376216f0c3d5c17ad4b5fee8db49dae79c20000b5de5964` |
+| `chi_sim.traineddata` | 2469156 | `a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730` |
+| `chi_tra.traineddata` | 2366642 | `529c5b5797d64b126065cd55f2bb4c7fd7b15790798091b1ff259941a829330b` |
+| `deu.traineddata` | 1525436 | `19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d` |
+| `eng.traineddata` | 4113088 | `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2` |
+| `fas.traineddata` | 431500 | `db1c0a91208aff00d3cf1ed2c1d23f76419afd5f024688b4f71adc3f2ce4a505` |
+| `fil.traineddata` | 1841715 | `2b17f68014ab44b88b5e2334ebcd0ce0090d9af7c6fbef6fab22e0bbd9a934dd` |
+| `fra.traineddata` | 1130365 | `ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca` |
+| `guj.traineddata` | 1418394 | `fa69658614b4946a9afae8853d67e0689838803dfa3d12c2e35ec53ee6f8df34` |
+| `heb.traineddata` | 961404 | `11f9e43ab227f786352a50f75c94c2e9906f1baba86d93276da19da7ce0904db` |
+| `hin.traineddata` | 1122751 | `4c73ffc59d497c186b19d1e90f5d721d678ea6b2e277b719bee4e2af12271825` |
+| `ind.traineddata` | 1122661 | `69786901da87ab8766c1ea7fbb10b28f2110c14da3f6c8f2735df131fba95d88` |
+| `ita.traineddata` | 2701314 | `b8f89e1e785118dac4d51ae042c029a64edb5c3ee42ef73027a6d412748d8827` |
+| `jpn.traineddata` | 2471260 | `1f5de9236d2e85f5fdf4b3c500f2d4926f8d9449f28f5394472d9e8d83b91b4d` |
+| `kor.traineddata` | 1677415 | `6b85e11d9bbf07863b97b3523b1b112844c43e713df8b66418a081fd1060b3b2` |
+| `mar.traineddata` | 2118233 | `0ba3f2d116972e72fe9e176bc84c38e81dfb6670f4ed1f7f6c8e16a27da7cb61` |
+| `msa.traineddata` | 1747801 | `e41a3e5febfec50c90371eb1cbb17a48b10cad387900e3420b1f134c1b766cba` |
+| `mya.traineddata` | 4640561 | `02aa6c25cfe9e583fa7b5d4131eac948f962308983f0f397df077dea58212b03` |
+| `nld.traineddata` | 6050296 | `ced0e5e046a84c908a6aa7accbef9a232c4a5d9a8276691b81c6ee64d02963f6` |
+| `pol.traineddata` | 4765518 | `c4476cdbc0e33d898d32345122b7be1cbf85ace15f920f06c7714756e1ef79b2` |
+| `por.traineddata` | 1982756 | `c4932b937207a9514b7514d518b931a99938c02a28a5a5a553f8599ed58b7deb` |
+| `rus.traineddata` | 3861738 | `e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225` |
+| `spa.traineddata` | 2294433 | `6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464` |
+| `swa.traineddata` | 2167651 | `395439d1ec308535066cbaea9b15e0e4cc81f8609170af76ab7e7e8d3ec42f3e` |
+| `tam.traineddata` | 3237963 | `d02fbec24be4b07e32e80d0ccfc3b6b67a3c5d61c9d0a7c8532677990912c6ec` |
+| `tel.traineddata` | 2769654 | `d10691fddd5b67802e1c12800ebb321d3b8bcd8d24a2ac3ff206f93188c04ab5` |
+| `tha.traineddata` | 1072600 | `294227cc2d1292b0acb28d61d4115c88252b96d466ca90b417cf4cf0c67bf07c` |
+| `tur.traineddata` | 4550554 | `7393381111e1152420fc4092cb44eef4237580d21b92bf30d7d221aad192c6b7` |
+| `ukr.traineddata` | 3825102 | `d59e53e2bded32f4445f124b4b00240fcac7e8044c003ab822ccb94f0b3db59b` |
+| `urd.traineddata` | 1398718 | `62e8250ce2a994106e313a82e26a516a39e2cf159d0ce3c5b5008387fd0d555f` |
+| `vie.traineddata` | 531275 | `79df64caf7bcfb2a27df5042ecb6121e196eada34da774956995747636d5bfa1` |

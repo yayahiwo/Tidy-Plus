@@ -21,11 +21,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ScaleGestureDetector
 import android.graphics.Rect
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.AutoCompleteTextView
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
@@ -60,6 +62,8 @@ import com.slavabarkov.tidy.TidySettings
 import com.slavabarkov.tidy.viewmodels.SearchViewModel
 import com.slavabarkov.tidy.adapters.ImageAdapter
 import com.slavabarkov.tidy.data.ImageEmbeddingDatabase
+import com.slavabarkov.tidy.search.HybridSearchRanker
+import com.slavabarkov.tidy.search.SearchableImage
 import com.slavabarkov.tidy.tokenizer.VocabAutocomplete
 import com.slavabarkov.tidy.tokenizer.VocabPrefixAdapter
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +76,7 @@ import kotlin.math.sqrt
 import kotlin.math.roundToInt
 import android.content.res.ColorStateList
 import android.graphics.Color
- 
+
 
 class SearchFragment : Fragment() {
     private var searchText: AutoCompleteTextView? = null
@@ -106,6 +110,7 @@ class SearchFragment : Fragment() {
     private var reindexProgressBar: ProgressBar? = null
     private var reindexCountText: TextView? = null
     private var findDuplicatesJob: Job? = null
+    private var textSearchJob: Job? = null
     private var pendingDbBackupText: String? = null
     private var autocompleteAdapter: VocabPrefixAdapter? = null
     private var suppressAutocomplete: Boolean = false
@@ -145,13 +150,13 @@ class SearchFragment : Fragment() {
     private var pendingFolderPickAction: PendingFolderPickAction? = null
     private var pendingFolderPickIds: List<Long> = emptyList()
 
-    private val permissionsRequest: ActivityResultLauncher<String> = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted: Boolean ->
+    private val permissionsRequest: ActivityResultLauncher<Array<String>> = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
         val action = pendingPermissionAction
         pendingPermissionAction = null
 
-        if (!isGranted) {
+        if (!hasReadPermission()) {
             Toast.makeText(context, "The app requires photo access!", Toast.LENGTH_SHORT)
                 .show()
             return@registerForActivityResult
@@ -164,6 +169,14 @@ class SearchFragment : Fragment() {
             PendingPermissionAction.ToolsTags -> showTagsDialogInternal()
             null -> Unit
         }
+    }
+
+    private val notificationPermissionRequest = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // Indexing remains allowed if notifications are denied; Android still exposes the active
+        // foreground service in system task management.
+        startReindexInternal()
     }
 
     private val intentSenderLauncher =
@@ -372,6 +385,24 @@ class SearchFragment : Fragment() {
             reindexProgressText?.text =
                 buildIndexingStatusText(progressPercent, count, mSearchViewModel.indexPaused)
             reindexCountText?.visibility = View.GONE
+        }
+
+        mORTImageViewModel.failures.observe(viewLifecycleOwner) {
+            if (!mSearchViewModel.pendingIndexRefresh) return@observe
+            val progressPercent = ((mORTImageViewModel.progress.value ?: 0.0) * 100).toInt()
+            val count = mORTImageViewModel.indexedCount.value ?: 0
+            reindexProgressText?.text =
+                buildIndexingStatusText(progressPercent, count, mSearchViewModel.indexPaused)
+        }
+
+        mORTImageViewModel.indexError.observe(viewLifecycleOwner) { message ->
+            if (message.isNullOrBlank() || !mSearchViewModel.pendingIndexRefresh) return@observe
+            mSearchViewModel.pendingIndexRefresh = false
+            mSearchViewModel.indexPaused = false
+            updateIndexingControls()
+            reindexProgressContainer?.visibility = View.VISIBLE
+            reindexProgressText?.text = "Indexing failed: $message"
+            Toast.makeText(requireContext(), "Indexing failed: $message", Toast.LENGTH_LONG).show()
         }
 
         mORTImageViewModel.isIndexing.observe(viewLifecycleOwner) { indexing ->
@@ -731,6 +762,7 @@ class SearchFragment : Fragment() {
     }
 
     private fun runCompoundTextSearch() {
+        textSearchJob?.cancel()
         val rv = recyclerView ?: return
         val tokens = mSearchViewModel.textSearchTokens.toList()
         if (tokens.isEmpty()) {
@@ -746,43 +778,58 @@ class SearchFragment : Fragment() {
         val minSimilarity: Float? =
             if (tokens.size >= 2 || mSearchViewModel.getShowTextSimilaritySlider()) threshold else null
 
-        val tokenEmbeddings = ArrayList<FloatArray>(tokens.size)
-        for (token in tokens) {
-            val existing = mSearchViewModel.textSearchEmbeddingByToken[token]
-            if (existing != null) {
-                tokenEmbeddings.add(existing)
-                continue
-            }
-            val emb = mORTTextViewModel.getTextEmbedding(token)
-            mSearchViewModel.textSearchEmbeddingByToken[token] = emb
-            tokenEmbeddings.add(emb)
-        }
+        val imageIds = mORTImageViewModel.idxList.toList()
+        val imageEmbeddings = mORTImageViewModel.embeddingsList.toList()
+        val imageOcrText = mORTImageViewModel.ocrTextById.toMap()
 
-        val idToIndex = HashMap<Long, Int>(mORTImageViewModel.idxList.size * 2)
-        for (i in mORTImageViewModel.idxList.indices) {
-            idToIndex[mORTImageViewModel.idxList[i]] = i
-        }
-
-        lifecycleScope.launch(Dispatchers.Default) {
-            var candidates: List<Long> = mORTImageViewModel.idxList
-            val scoreSumById = HashMap<Long, Float>(candidates.size)
-
-            for (termEmb in tokenEmbeddings) {
-                val nextCandidates = ArrayList<Long>(candidates.size)
-                for (id in candidates) {
-                    val idx = idToIndex[id] ?: continue
-                    val score = termEmb.dot(mORTImageViewModel.embeddingsList[idx])
-                    if (minSimilarity == null || score >= minSimilarity) {
-                        nextCandidates.add(id)
-                        scoreSumById[id] = (scoreSumById[id] ?: 0f) + score
-                    }
+        val searchErrorHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+            view?.post {
+                if (isAdded) {
+                    Toast.makeText(
+                        requireContext(),
+                        "Search failed: ${error.message ?: "unknown error"}",
+                        Toast.LENGTH_LONG,
+                    ).show()
                 }
-                candidates = nextCandidates
-                if (candidates.isEmpty()) break
+            }
+        }
+        textSearchJob = viewLifecycleOwner.lifecycleScope.launch(
+            Dispatchers.Default + searchErrorHandler
+        ) {
+            val searchJob = requireNotNull(coroutineContext[kotlinx.coroutines.Job])
+            val tokenEmbeddings = ArrayList<FloatArray>(tokens.size)
+            for (token in tokens) {
+                if (!searchJob.isActive) return@launch
+                val existing = mSearchViewModel.textSearchEmbeddingByToken[token]
+                if (existing != null) {
+                    tokenEmbeddings.add(existing)
+                    continue
+                }
+                val embedding = mORTTextViewModel.getTextEmbedding(token)
+                if (!searchJob.isActive) return@launch
+                mSearchViewModel.textSearchEmbeddingByToken[token] = embedding
+                tokenEmbeddings.add(embedding)
             }
 
-            val denom = tokenEmbeddings.size.coerceAtLeast(1).toFloat()
-            val results = candidates.sortedByDescending { (scoreSumById[it] ?: 0f) / denom }
+            val images = ArrayList<SearchableImage>(imageIds.size)
+            for (index in imageIds.indices) {
+                if (!searchJob.isActive) return@launch
+                val id = imageIds[index]
+                images.add(
+                    SearchableImage(
+                        id = id,
+                        embedding = imageEmbeddings[index],
+                        ocrText = imageOcrText[id],
+                    )
+                )
+            }
+            val results = HybridSearchRanker.rankCompound(
+                queries = tokens,
+                searchEmbeddings = tokenEmbeddings,
+                images = images,
+                minVisualSimilarity = minSimilarity,
+                shouldContinue = { searchJob.isActive },
+            )
             val combined = averageEmbeddings(tokenEmbeddings)
 
             withContext(Dispatchers.Main) {
@@ -1005,11 +1052,7 @@ class SearchFragment : Fragment() {
     private fun queryImageIdsForDisplay(ctx: Context): List<Long> {
         val contentResolver = ctx.contentResolver
         val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME
-        )
+        val projection = arrayOf(MediaStore.Images.Media._ID)
 
         val bucketIds = mSearchViewModel.getIndexedBucketIds()
         val selection: String?
@@ -1027,10 +1070,7 @@ class SearchFragment : Fragment() {
         contentResolver.query(uri, projection, selection, selectionArgs, "${MediaStore.Images.Media._ID} DESC")
             ?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val bucketNameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
                 while (cursor.moveToNext()) {
-                    val bucketName = cursor.getString(bucketNameCol)
-                    if (bucketName == "Screenshots") continue
                     ids.add(cursor.getLong(idCol))
                 }
             }
@@ -1056,24 +1096,29 @@ class SearchFragment : Fragment() {
         }
     }
 
-    private fun requiredPermission(): String {
-        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            android.Manifest.permission.READ_MEDIA_IMAGES
-        } else {
-            android.Manifest.permission.READ_EXTERNAL_STORAGE
-        }
+    private fun requiredPermissions(): Array<String> = when {
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            arrayOf(
+                android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU ->
+            arrayOf(android.Manifest.permission.READ_MEDIA_IMAGES)
+        else -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
     private fun hasReadPermission(): Boolean {
         val ctx = context ?: return false
-        return ContextCompat.checkSelfPermission(ctx, requiredPermission()) == PackageManager.PERMISSION_GRANTED
+        return requiredPermissions().any { permission ->
+            ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
     private fun runStartupFlow() {
         val ctx = context ?: return
         if (!hasReadPermission()) {
             pendingPermissionAction = PendingPermissionAction.Startup
-            permissionsRequest.launch(requiredPermission())
+            permissionsRequest.launch(requiredPermissions())
             return
         }
 
@@ -1360,27 +1405,50 @@ class SearchFragment : Fragment() {
                     isEnabled = qnnAvailable
                     isChecked = qnnAvailable && prefs.getBoolean(TidySettings.KEY_INDEX_USE_QNN, false)
                 }
+                val density = resources.displayMetrics.density
+                val listHeight = ((items.size * 48 * density).roundToInt())
+                    .coerceAtMost((resources.displayMetrics.heightPixels * 0.45f).roundToInt())
+                    .coerceAtLeast((56 * density).roundToInt())
+                val folderList = ListView(requireContext()).apply {
+                    choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                    adapter = ArrayAdapter(
+                        requireContext(),
+                        android.R.layout.simple_list_item_multiple_choice,
+                        items,
+                    )
+                    checked.indices.forEach { index -> setItemChecked(index, checked[index]) }
+                    setOnItemClickListener { _, _, which, _ ->
+                        checked[which] = isItemChecked(which)
+                        if (which == 0 && checked[0]) {
+                            for (i in 1 until checked.size) {
+                                checked[i] = false
+                                setItemChecked(i, false)
+                            }
+                        } else if (which > 0 && checked[which]) {
+                            checked[0] = false
+                            setItemChecked(0, false)
+                        }
+                    }
+                }
                 val optionsView = LinearLayout(requireContext()).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(48, 16, 48, 0)
-                    addView(useQnnCheckbox)
+                    addView(
+                        folderList,
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            listHeight,
+                        ),
+                    )
+                    if (qnnAvailable) {
+                        setPadding(0, 0, 0, (8 * density).roundToInt())
+                        addView(useQnnCheckbox)
+                    }
                 }
 
                 MaterialAlertDialogBuilder(requireContext())
                     .setTitle("Folders to index")
-                    .setMultiChoiceItems(items.toTypedArray(), checked) { _, which, isChecked ->
-                        if (which == 0) {
-                            if (isChecked) {
-                                for (i in 1 until checked.size) checked[i] = false
-                            }
-                            checked[0] = isChecked
-                        } else {
-                            checked[which] = isChecked
-                            if (isChecked) checked[0] = false
-                        }
-                    }
                     .setView(optionsView)
-                    .setPositiveButton("OK") { _, _ ->
+                    .setPositiveButton("Start indexing") { _, _ ->
                         val selected = buckets
                             .filterIndexed { idx, _ -> checked[idx + 1] }
                             .map { it.first.toString() }
@@ -1428,13 +1496,32 @@ class SearchFragment : Fragment() {
     private fun startReindex() {
         if (!hasReadPermission()) {
             pendingPermissionAction = PendingPermissionAction.Reindex
-            permissionsRequest.launch(requiredPermission())
+            permissionsRequest.launch(requiredPermissions())
             return
         }
         startReindexInternal()
     }
 
     private fun startReindexInternal() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                requireContext(),
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            val preferences = requireContext().getSharedPreferences(
+                TidySettings.PREFS_NAME,
+                Context.MODE_PRIVATE,
+            )
+            if (!preferences.getBoolean(TidySettings.KEY_NOTIFICATION_PERMISSION_REQUESTED, false)) {
+                preferences.edit()
+                    .putBoolean(TidySettings.KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+                    .apply()
+                notificationPermissionRequest.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+
         mSearchViewModel.pendingIndexRefresh = true
         mSearchViewModel.indexPaused = false
         updateIndexingControls()
@@ -1448,7 +1535,9 @@ class SearchFragment : Fragment() {
 
     private fun buildIndexingStatusText(progressPercent: Int, indexedCount: Int, paused: Boolean): String {
         val status = if (paused) "Indexing paused" else "Updating index"
-        return "$status: ${progressPercent}% • $indexedCount"
+        val skipped = mORTImageViewModel.failures.value ?: 0
+        val skippedText = if (skipped > 0) " • $skipped skipped" else ""
+        return "$status: ${progressPercent}% • $indexedCount$skippedText"
     }
 
     private fun finishReindex() {
@@ -1622,7 +1711,7 @@ class SearchFragment : Fragment() {
     private fun showMetadataTagsDialog() {
         if (!hasReadPermission()) {
             pendingPermissionAction = PendingPermissionAction.ToolsTags
-            permissionsRequest.launch(requiredPermission())
+            permissionsRequest.launch(requiredPermissions())
             return
         }
         showTagsDialogInternal()
@@ -1692,7 +1781,6 @@ class SearchFragment : Fragment() {
             val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val projection = arrayOf(
                 MediaStore.Images.Media._ID,
-                MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
                 MediaStore.MediaColumns.RELATIVE_PATH,
                 MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.Images.Media.DATA,
@@ -1716,15 +1804,11 @@ class SearchFragment : Fragment() {
             val rows = ArrayList<MediaRow>(4096)
             appCtx.contentResolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val bucketNameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
                 val relPathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
                 val displayNameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                 val dataCol = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
                 while (cursor.moveToNext()) {
                     if (!isActive) return@launch
-                    val bucketName = cursor.getString(bucketNameCol)
-                    if (bucketName == "Screenshots") continue
-
                     val id = cursor.getLong(idCol)
                     val relPath = if (relPathCol >= 0) cursor.getString(relPathCol) else null
                     val displayName = if (displayNameCol >= 0) cursor.getString(displayNameCol) else null
@@ -1868,7 +1952,7 @@ class SearchFragment : Fragment() {
     ) {
         val maxToShow = 2000
         val header = buildString {
-            appendLine("Scope: $scopeLabel (excluding Screenshots)")
+            appendLine("Scope: $scopeLabel")
             appendLine("Images scanned: $scanned")
             appendLine("Images with tags: $taggedImages")
             appendLine("Unique tags: $totalUniqueTags")
@@ -1986,11 +2070,7 @@ class SearchFragment : Fragment() {
         val appCtx = requireContext().applicationContext
         lifecycleScope.launch(Dispatchers.IO) {
             val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            val projection = arrayOf(
-                MediaStore.Images.Media._ID,
-                MediaStore.Images.Media.BUCKET_ID,
-                MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            )
+            val projection = arrayOf(MediaStore.Images.Media._ID)
 
             val bucketIds = mSearchViewModel.getIndexedBucketIds()
             val selection: String?
@@ -2007,10 +2087,7 @@ class SearchFragment : Fragment() {
             val matched = ArrayList<Long>(256)
             appCtx.contentResolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val bucketNameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
                 while (cursor.moveToNext()) {
-                    val bucketName = cursor.getString(bucketNameCol)
-                    if (bucketName == "Screenshots") continue
                     val id = cursor.getLong(idCol)
                     val imageUri = ContentUris.withAppendedId(uri, id)
                     val xmp = try {
@@ -2109,7 +2186,6 @@ class SearchFragment : Fragment() {
         val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.MIME_TYPE,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -2135,15 +2211,11 @@ class SearchFragment : Fragment() {
         val typeCounts = linkedMapOf<String, Long>()
 
         contentResolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
-            val bucketNameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
             val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
             val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
             val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
 
             while (cursor.moveToNext()) {
-                val bucketName = cursor.getString(bucketNameCol)
-                if (bucketName == "Screenshots") continue
-
                 totalImages += 1
                 val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
                 totalBytes += size
@@ -2183,7 +2255,7 @@ class SearchFragment : Fragment() {
         val types = r.typeCounts.entries.joinToString("\n") { (k, v) -> "  - $k: $v" }
         val dbTotal = r.dbBytes + r.dbWalBytes + r.dbShmBytes
         return buildString {
-            appendLine("Scope: ${r.scopeLabel} (excluding Screenshots)")
+            appendLine("Scope: ${r.scopeLabel}")
             appendLine("Images on disk: ${r.totalImages}")
             appendLine("Total size on disk: ${formatBytes(r.totalBytes)} (${r.totalBytes} bytes)")
             appendLine()
@@ -2203,7 +2275,7 @@ class SearchFragment : Fragment() {
     private fun showStatsDialog() {
         if (!hasReadPermission()) {
             pendingPermissionAction = PendingPermissionAction.ToolsStats
-            permissionsRequest.launch(requiredPermission())
+            permissionsRequest.launch(requiredPermissions())
             return
         }
         showStatsDialogInternal()
@@ -2698,7 +2770,6 @@ class SearchFragment : Fragment() {
             while (cursor.moveToNext()) {
                 val bucketId = cursor.getLong(idCol)
                 val bucketName = cursor.getString(nameCol) ?: "(Unnamed)"
-                if (bucketName == "Screenshots") continue
                 if (!bucketMap.containsKey(bucketId)) bucketMap[bucketId] = bucketName
             }
         }

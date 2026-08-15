@@ -45,7 +45,7 @@
         android:padding="6dp"
         android:scaleType="center"
         android:src="@drawable/ic_expand_diagonal"
-        android:tint="?attr/colorOnSurface"
+        app:tint="?attr/colorOnSurface"
         android:visibility="gone"
         app:layout_constraintBottom_toBottomOf="@id/item_image"
         app:layout_constraintEnd_toEndOf="@id/item_image" />

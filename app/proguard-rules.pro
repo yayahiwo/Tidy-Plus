@@ -12,6 +12,9 @@
 #   public *;
 #}
 
+# Tesseract4Android exposes native methods through JNI.
+-keep class com.googlecode.tesseract.android.** { *; }
+
 # Uncomment this to preserve the line number information for
 # debugging stack traces.
 #-keepattributes SourceFile,LineNumberTable
