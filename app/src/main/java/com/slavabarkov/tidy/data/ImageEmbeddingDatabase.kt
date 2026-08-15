@@ -14,7 +14,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import java.lang.reflect.Type
 
-@Database(entities = [ImageEmbedding::class], version = 2, exportSchema = false)
+@Database(entities = [ImageEmbedding::class], version = 3, exportSchema = false)
 abstract class ImageEmbeddingDatabase : RoomDatabase() {
     abstract fun imageEmbeddingDao(): ImageEmbeddingDao
 
@@ -76,6 +76,97 @@ abstract class ImageEmbeddingDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val columns = linkedMapOf<String, String>()
+                db.query("PRAGMA table_info(image_embeddings)").use { cursor ->
+                    val nameIndex = cursor.getColumnIndexOrThrow("name")
+                    val typeIndex = cursor.getColumnIndexOrThrow("type")
+                    while (cursor.moveToNext()) {
+                        columns[cursor.getString(nameIndex)] = cursor.getString(typeIndex)
+                    }
+                }
+
+                db.execSQL(
+                    """
+                    CREATE TABLE image_embeddings_v3 (
+                        id INTEGER NOT NULL,
+                        date INTEGER NOT NULL,
+                        embedding BLOB NOT NULL,
+                        ocrText TEXT,
+                        ocrVersion INTEGER NOT NULL,
+                        visualVersion INTEGER NOT NULL,
+                        PRIMARY KEY(id)
+                    )
+                    """.trimIndent()
+                )
+
+                val optionalColumns = listOf("ocrText", "ocrVersion", "visualVersion")
+                    .filter { columns.containsKey(it) }
+                val selectColumns = (listOf("id", "date", "embedding") + optionalColumns)
+                    .joinToString(", ")
+                val cursor = db.query("SELECT $selectColumns FROM image_embeddings")
+                val insert = db.compileStatement(
+                    """
+                    INSERT OR REPLACE INTO image_embeddings_v3
+                    (id, date, embedding, ocrText, ocrVersion, visualVersion)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """.trimIndent()
+                )
+                val listType: Type = object : TypeToken<FloatArray>() {}.type
+                val gson = Gson()
+
+                cursor.use {
+                    val idIndex = it.getColumnIndexOrThrow("id")
+                    val dateIndex = it.getColumnIndexOrThrow("date")
+                    val embeddingIndex = it.getColumnIndexOrThrow("embedding")
+                    val ocrTextIndex = it.getColumnIndex("ocrText")
+                    val ocrVersionIndex = it.getColumnIndex("ocrVersion")
+                    val visualVersionIndex = it.getColumnIndex("visualVersion")
+
+                    while (it.moveToNext()) {
+                        val embeddingWasBlob =
+                            it.getType(embeddingIndex) == android.database.Cursor.FIELD_TYPE_BLOB
+                        val embeddingBlob = if (embeddingWasBlob) {
+                            it.getBlob(embeddingIndex)
+                        } else {
+                            val json = it.getString(embeddingIndex)
+                            val floats = try {
+                                gson.fromJson<FloatArray>(json, listType) ?: floatArrayOf()
+                            } catch (_: Exception) {
+                                floatArrayOf()
+                            }
+                            Converters.fromFloatArray(floats)
+                        }
+
+                        insert.clearBindings()
+                        insert.bindLong(1, it.getLong(idIndex))
+                        insert.bindLong(2, it.getLong(dateIndex))
+                        insert.bindBlob(3, embeddingBlob)
+                        if (ocrTextIndex >= 0 && !it.isNull(ocrTextIndex)) {
+                            insert.bindString(4, it.getString(ocrTextIndex))
+                        } else {
+                            insert.bindNull(4)
+                        }
+                        insert.bindLong(
+                            5,
+                            if (ocrVersionIndex >= 0) it.getLong(ocrVersionIndex) else 0L,
+                        )
+                        val visualVersion = when {
+                            !embeddingWasBlob -> 0L
+                            visualVersionIndex >= 0 -> it.getLong(visualVersionIndex)
+                            else -> 1L
+                        }
+                        insert.bindLong(6, visualVersion)
+                        insert.executeInsert()
+                    }
+                }
+
+                db.execSQL("DROP TABLE image_embeddings")
+                db.execSQL("ALTER TABLE image_embeddings_v3 RENAME TO image_embeddings")
+            }
+        }
+
         @Volatile
         private var INSTANCE: ImageEmbeddingDatabase? = null
 
@@ -88,7 +179,7 @@ abstract class ImageEmbeddingDatabase : RoomDatabase() {
                     ImageEmbeddingDatabase::class.java,
                     "image_embedding_database"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                 INSTANCE = instance
                 return instance

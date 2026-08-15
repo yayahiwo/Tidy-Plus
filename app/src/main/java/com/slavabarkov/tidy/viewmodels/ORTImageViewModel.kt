@@ -9,6 +9,7 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.app.Application
 import android.content.ContentValues
+import android.content.Intent
 import android.content.ContentUris
 import android.content.ContentResolver
 import android.database.Cursor
@@ -19,17 +20,21 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Environment
-import android.os.PowerManager
 import android.provider.MediaStore
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.*
 import com.slavabarkov.tidy.R
 import com.slavabarkov.tidy.TidySettings
 import com.slavabarkov.tidy.data.ImageEmbedding
 import com.slavabarkov.tidy.data.ImageEmbeddingDatabase
 import com.slavabarkov.tidy.data.ImageEmbeddingRepository
+import com.slavabarkov.tidy.index.IndexingForegroundService
+import com.slavabarkov.tidy.ocr.OcrEngine
+import com.slavabarkov.tidy.ocr.OcrPolicy
+import com.slavabarkov.tidy.ocr.TesseractOcrEngine
 import com.slavabarkov.tidy.allocateModelInputBuffer
 import com.slavabarkov.tidy.normalizeL2
 import com.slavabarkov.tidy.preProcessInto
@@ -45,6 +50,7 @@ import java.util.*
 class ORTImageViewModel(application: Application) : AndroidViewModel(application) {
     private var ortEnv: OrtEnvironment = OrtEnvironment.getEnvironment()
     private var repository: ImageEmbeddingRepository
+    private val indexingServiceIntent = Intent(application, IndexingForegroundService::class.java)
     private val visualModelBytes: ByteArray = run {
         val resources = getApplication<Application>().resources
         resources.openRawResource(R.raw.visual_quant).readBytes()
@@ -55,9 +61,12 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
     @Volatile private var qnnSupportedCached: Boolean? = null
     var idxList: ArrayList<Long> = arrayListOf()
     var embeddingsList: ArrayList<FloatArray> = arrayListOf()
+    var ocrTextById: MutableMap<Long, String?> = linkedMapOf()
     var progress: MutableLiveData<Double> = MutableLiveData(0.0)
     var indexedCount: MutableLiveData<Int> = MutableLiveData(0)
     var isIndexing: MutableLiveData<Boolean> = MutableLiveData(false)
+    var failures: MutableLiveData<Int> = MutableLiveData(0)
+    var indexError: MutableLiveData<String?> = MutableLiveData(null)
     private var indexingJob: Job? = null
     private var indexingRunId: Int = 0
 
@@ -66,6 +75,10 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
         private const val INSERT_BATCH_SIZE = 100
         private const val PERF_LOG_TAG = "TidyPerf"
         private const val PERF_LOG_EVERY_INDEXED = 1000
+        private const val EMBEDDING_DIMENSION = 512
+        private const val OCR_MAX_DIMENSION = 2560
+        private const val OCR_VERSION = 1
+        private const val VISUAL_VERSION = 1
     }
 
     private enum class VisualExecution {
@@ -98,7 +111,6 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
 
         var totalImagesInCursor: Int = 0
         var cursorRowsSeen: Int = 0
-        var screenshotsSkipped: Int = 0
         var desiredIdsCount: Int = 0
 
         var dbHits: Int = 0
@@ -136,7 +148,6 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                 append(" dbHits=").append(dbHits)
                 append(" decodeFailed=").append(decodeFailed)
                 append(" cursorRowsSeen=").append(cursorRowsSeen)
-                append(" screenshotsSkipped=").append(screenshotsSkipped)
                 append(" desiredIds=").append(desiredIdsCount)
                 append(" wallSec=").append(sec(wallNs))
                 append(" measuredMs=").append(ms(measuredNs))
@@ -248,6 +259,32 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
         return null
     }
 
+    private fun decodeBitmapForOcr(
+        contentResolver: ContentResolver,
+        uri: Uri,
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, bounds)
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > OCR_MAX_DIMENSION ||
+            bounds.outHeight / sampleSize > OCR_MAX_DIMENSION
+        ) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+        }
+        return contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, options)
+        }
+    }
+
     private fun decodeBitmapForEmbedding(
         contentResolver: ContentResolver,
         uri: Uri,
@@ -344,11 +381,31 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun generateIndex() {
-        indexingJob?.cancel()
+        val previousJob = indexingJob
+        previousJob?.cancel()
         indexingRunId += 1
         val runId = indexingRunId
+        val application = getApplication<Application>()
+        try {
+            ContextCompat.startForegroundService(application, indexingServiceIntent)
+        } catch (error: Exception) {
+            application.stopService(indexingServiceIntent)
+            indexError.value = error.message ?: "Unable to start background indexing"
+            isIndexing.value = false
+            indexingJob = null
+            return
+        }
 
-        indexingJob = viewModelScope.launch(Dispatchers.Default) {
+        val errorHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+            if (indexingRunId == runId) {
+                indexError.postValue(error.message ?: "Unable to update the local image index")
+                isIndexing.postValue(false)
+                application.stopService(indexingServiceIntent)
+            }
+            Log.e(PERF_LOG_TAG, "Unhandled indexing failure", error)
+        }
+        indexingJob = viewModelScope.launch(Dispatchers.Default + errorHandler) {
+            previousJob?.join()
             val perf = IndexPerf().apply {
                 this.runId = runId
                 this.startNs = nowNs()
@@ -365,20 +422,22 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
             fun postIndexedCount(value: Int) {
                 if (isLatest()) indexedCount.postValue(value)
             }
+            fun postFailures(value: Int) {
+                if (isLatest()) failures.postValue(value)
+            }
 
             postIsIndexing(true)
             postProgress(0.0)
             postIndexedCount(0)
-
-            val pm = getApplication<Application>().getSystemService(PowerManager::class.java)
-            val localWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Tidy:Indexing").apply {
-                setReferenceCounted(false)
-                // Keep CPU running if the screen turns off during indexing (safety timeout).
-                acquire(2 * 60 * 60 * 1000L)
-            }
+            postFailures(0)
+            if (isLatest()) indexError.postValue(null)
 
             val newIdxList = ArrayList<Long>()
             val newEmbeddingsList = ArrayList<FloatArray>()
+            val newOcrTextById = linkedMapOf<Long, String?>()
+            var failedImages = 0
+            var ocrEngine: OcrEngine? = null
+            var ocrInitializationError: Exception? = null
 
             val uri: Uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val inputName = "pixel_values"
@@ -396,11 +455,20 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
             val floats = FloatArray(3 * stride)
             val imgData = allocateModelInputBuffer()
 
+            val pathColumnName =
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    MediaStore.MediaColumns.RELATIVE_PATH
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaStore.Images.Media.DATA
+                }
             val projection = arrayOf(
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.DATE_MODIFIED,
                 MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-                MediaStore.Images.Media.BUCKET_ID
+                MediaStore.Images.Media.BUCKET_ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                pathColumnName,
             )
             val sortOrder = "${MediaStore.Images.Media._ID} ASC"
             val contentResolver: ContentResolver = getApplication<Application>().contentResolver
@@ -424,22 +492,30 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
             }
 
             val queryStart = perf.nowNs()
-            val cursor: Cursor? =
+            val cursor: Cursor =
                 contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)
+                    ?: throw java.io.IOException("Android returned no image-library cursor")
             perf.cursorQueryNs += (perf.nowNs() - queryStart)
-            val totalImages = cursor?.count ?: 0
+            val totalImages = cursor.count
             perf.totalImagesInCursor = totalImages
             val desiredIds: HashSet<Long> = hashSetOf()
             var completedNormally = false
             try {
-                cursor?.use {
+                cursor.use {
                     val idColumn: Int = it.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
                     val dateColumn: Int =
                         it.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
                     val bucketColumn: Int =
                         it.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                    val displayNameColumn: Int =
+                        it.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val pathColumn: Int = it.getColumnIndexOrThrow(pathColumnName)
 
-                    data class MediaRow(val id: Long, val date: Long)
+                    data class MediaRow(
+                        val id: Long,
+                        val date: Long,
+                        val shouldOcr: Boolean,
+                    )
 
                     suspend fun processBatch(batch: List<MediaRow>) {
                         if (batch.isEmpty()) return
@@ -461,70 +537,125 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                             toInsert.clear()
                         }
 
+                        fun appendRecord(record: ImageEmbedding) {
+                            newIdxList.add(record.id)
+                            newEmbeddingsList.add(record.embedding)
+                            newOcrTextById[record.id] = record.ocrText
+                            postIndexedCount(newIdxList.size)
+                        }
+
                         for (row in batch) {
                             if (!isActive || !isLatest()) return
 
-                            val record = recordById[row.id]
-                            if (record != null) {
-                                perf.dbHits += 1
-                                newIdxList.add(record.id)
-                                newEmbeddingsList.add(record.embedding)
-                                postIndexedCount(newIdxList.size)
-                                continue
-                            }
-
-                            val imageUri: Uri = ContentUris.withAppendedId(uri, row.id)
-                            val decodeStart = perf.nowNs()
-                            val decoded = decodeBitmapForEmbedding(contentResolver, imageUri)
-                            perf.decodeNs += (perf.nowNs() - decodeStart)
-                            if (decoded == null) {
-                                perf.decodeFailed += 1
-                                continue
-                            }
                             try {
-                                val cropSize = minOf(decoded.width, decoded.height)
-                                val cropX = (decoded.width - cropSize) / 2
-                                val cropY = (decoded.height - cropSize) / 2
-                                srcRect.set(cropX, cropY, cropX + cropSize, cropY + cropSize)
-                                val cropStart = perf.nowNs()
-                                workCanvas.drawBitmap(decoded, srcRect, dstRect, paint)
-                                perf.cropDrawNs += (perf.nowNs() - cropStart)
+                                val cached = recordById[row.id]
+                                val cachedVisualIsCurrent = cached?.date == row.date &&
+                                    cached.visualVersion == VISUAL_VERSION &&
+                                    cached.embedding.size == EMBEDDING_DIMENSION
+                                val cachedOcrIsCurrent = cachedVisualIsCurrent &&
+                                    cached?.ocrVersion == OCR_VERSION && cached.ocrText != null
 
-                                val preStart = perf.nowNs()
-                                preProcessInto(workBitmap, bmpData, floats, imgData)
-                                perf.preprocessNs += (perf.nowNs() - preStart)
+                                if (cachedVisualIsCurrent && (!row.shouldOcr || cachedOcrIsCurrent)) {
+                                    perf.dbHits += 1
+                                    appendRecord(cached!!)
+                                    continue
+                                }
 
-                                val tensorStart = perf.nowNs()
-                                val inputTensor = OnnxTensor.createTensor(ortEnv, imgData, inputShape)
-                                perf.tensorCreateNs += (perf.nowNs() - tensorStart)
-
-                                inputTensor.use {
-                                    inputMap[inputName] = inputTensor
-                                    val inferStart = perf.nowNs()
-                                    val output = session.run(inputMap)
-                                    perf.inferenceNs += (perf.nowNs() - inferStart)
-                                    output.use {
-                                        @Suppress("UNCHECKED_CAST") val rawOutput =
-                                            ((output[0].value) as Array<FloatArray>)[0]
-                                        val normStart = perf.nowNs()
-                                        normalizeL2(rawOutput)
-                                        perf.normalizeNs += (perf.nowNs() - normStart)
-
-                                        toInsert.add(ImageEmbedding(row.id, row.date, rawOutput))
-                                        if (toInsert.size >= INSERT_BATCH_SIZE) flushInserts()
-
-                                        perf.embedded += 1
-                                        newIdxList.add(row.id)
-                                        newEmbeddingsList.add(rawOutput)
-                                        postIndexedCount(newIdxList.size)
+                                val imageUri = ContentUris.withAppendedId(uri, row.id)
+                                val ocrText = if (row.shouldOcr) {
+                                    try {
+                                        val ocrDecodeStart = perf.nowNs()
+                                        val sourceBitmap = decodeBitmapForOcr(contentResolver, imageUri)
+                                            ?: throw java.io.IOException(
+                                                "Unable to decode $imageUri for OCR"
+                                            )
+                                        perf.decodeNs += (perf.nowNs() - ocrDecodeStart)
+                                        try {
+                                            val engine = ocrEngine ?: try {
+                                                TesseractOcrEngine(application).also { ocrEngine = it }
+                                            } catch (error: Exception) {
+                                                ocrInitializationError = error
+                                                throw error
+                                            }
+                                            engine.recognize(sourceBitmap)
+                                        } finally {
+                                            sourceBitmap.recycle()
+                                        }
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (error: Exception) {
+                                        if (ocrInitializationError != null) throw error
+                                        failedImages += 1
+                                        postFailures(failedImages)
+                                        Log.w(PERF_LOG_TAG, "OCR failed for image ${row.id}", error)
+                                        null
                                     }
-                                    inputMap.clear()
+                                } else {
+                                    cached?.ocrText ?: ""
                                 }
-                            } finally {
-                                try {
-                                    decoded.recycle()
-                                } catch (_: Exception) {
+
+                                val embedding = if (cachedVisualIsCurrent) {
+                                    cached!!.embedding
+                                } else {
+                                    val decodeStart = perf.nowNs()
+                                    val decoded = decodeBitmapForEmbedding(contentResolver, imageUri)
+                                        ?: throw java.io.IOException("Unable to decode $imageUri")
+                                    perf.decodeNs += (perf.nowNs() - decodeStart)
+                                    try {
+                                        val cropSize = minOf(decoded.width, decoded.height)
+                                        val cropX = (decoded.width - cropSize) / 2
+                                        val cropY = (decoded.height - cropSize) / 2
+                                        srcRect.set(cropX, cropY, cropX + cropSize, cropY + cropSize)
+                                        val cropStart = perf.nowNs()
+                                        workCanvas.drawBitmap(decoded, srcRect, dstRect, paint)
+                                        perf.cropDrawNs += (perf.nowNs() - cropStart)
+
+                                        val preStart = perf.nowNs()
+                                        preProcessInto(workBitmap, bmpData, floats, imgData)
+                                        perf.preprocessNs += (perf.nowNs() - preStart)
+
+                                        val tensorStart = perf.nowNs()
+                                        val inputTensor = OnnxTensor.createTensor(ortEnv, imgData, inputShape)
+                                        perf.tensorCreateNs += (perf.nowNs() - tensorStart)
+                                        inputTensor.use {
+                                            inputMap[inputName] = inputTensor
+                                            val inferStart = perf.nowNs()
+                                            val output = session.run(inputMap)
+                                            perf.inferenceNs += (perf.nowNs() - inferStart)
+                                            output.use {
+                                                @Suppress("UNCHECKED_CAST")
+                                                val rawOutput =
+                                                    ((output[0].value) as Array<FloatArray>)[0]
+                                                val normStart = perf.nowNs()
+                                                normalizeL2(rawOutput)
+                                                perf.normalizeNs += (perf.nowNs() - normStart)
+                                                rawOutput
+                                            }
+                                        }.also { inputMap.clear() }
+                                    } finally {
+                                        decoded.recycle()
+                                    }.also { perf.embedded += 1 }
                                 }
+
+                                val updated = ImageEmbedding(
+                                    id = row.id,
+                                    date = row.date,
+                                    embedding = embedding,
+                                    ocrText = ocrText,
+                                    ocrVersion = if (row.shouldOcr) OCR_VERSION else cached?.ocrVersion ?: 0,
+                                    visualVersion = VISUAL_VERSION,
+                                )
+                                toInsert.add(updated)
+                                if (toInsert.size >= INSERT_BATCH_SIZE) flushInserts()
+                                appendRecord(updated)
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                if (ocrInitializationError != null) throw error
+                                perf.decodeFailed += 1
+                                failedImages += 1
+                                postFailures(failedImages)
+                                Log.w(PERF_LOG_TAG, "Skipping image ${row.id}", error)
                             }
 
                             val indexed = newIdxList.size
@@ -545,19 +676,26 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
 
                         val id: Long = it.getLong(idColumn)
                         val date: Long = it.getLong(dateColumn)
-                        val bucket: String = it.getString(bucketColumn)
-                        // Don't add screenshots to image index
-                        if (bucket == "Screenshots") {
-                            perf.screenshotsSkipped += 1
-                            if (totalImages > 0) {
-                                postProgress(it.position.toDouble() / totalImages.toDouble())
-                            }
-                            continue
-                        }
+                        val bucket =
+                            if (it.isNull(bucketColumn)) null else it.getString(bucketColumn)
+                        val displayName =
+                            if (it.isNull(displayNameColumn)) null else it.getString(displayNameColumn)
+                        val relativeOrDataPath =
+                            if (it.isNull(pathColumn)) null else it.getString(pathColumn)
 
                         desiredIds.add(id)
                         perf.desiredIdsCount += 1
-                        pending.add(MediaRow(id = id, date = date))
+                        pending.add(
+                            MediaRow(
+                                id = id,
+                                date = date,
+                                shouldOcr = OcrPolicy.shouldIndex(
+                                    bucket,
+                                    displayName,
+                                    relativeOrDataPath,
+                                ),
+                            )
+                        )
                         if (pending.size >= DB_ID_BATCH_SIZE) {
                             processBatch(pending)
                             pending.clear()
@@ -573,19 +711,28 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                 }
 
                 if (isActive && isLatest()) {
-                    completedNormally = true
-
-                    viewModelScope.launch(Dispatchers.IO) purge@{
-                        if (!isLatest()) return@purge
-                        val existingIds = repository.getAllIds().toHashSet()
-                        existingIds.removeAll(desiredIds)
-                        if (existingIds.isNotEmpty()) repository.deleteByIds(existingIds.toList())
+                    val existingIds = withContext(Dispatchers.IO) {
+                        repository.getAllIds().toHashSet()
                     }
+                    existingIds.removeAll(desiredIds)
+                    if (isActive && isLatest() && existingIds.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            if (isLatest()) repository.deleteByIds(existingIds.toList())
+                        }
+                    }
+                    completedNormally = isActive && isLatest()
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isLatest()) {
+                    indexError.postValue(error.message ?: "Unable to update the local image index")
+                }
+                Log.e(PERF_LOG_TAG, "Indexing failed", error)
             } finally {
-                cursor?.close()
+                cursor.close()
                 try {
-                    if (localWakeLock.isHeld) localWakeLock.release()
+                    ocrEngine?.close()
                 } catch (_: Exception) {
                 }
 
@@ -609,6 +756,7 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                     withContext(NonCancellable + Dispatchers.Main) {
                         idxList = newIdxList
                         embeddingsList = newEmbeddingsList
+                        ocrTextById = newOcrTextById
                     }
                     if (completedNormally) {
                         withContext(NonCancellable) {
@@ -617,13 +765,21 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
                     }
                     withContext(NonCancellable) {
                         postIsIndexing(false)
+                        application.stopService(indexingServiceIntent)
                     }
                 }
+            }
+        }
+        indexingJob?.invokeOnCompletion {
+            if (indexingRunId == runId) {
+                isIndexing.postValue(false)
+                application.stopService(indexingServiceIntent)
             }
         }
     }
 
     override fun onCleared() {
+        getApplication<Application>().stopService(indexingServiceIntent)
         super.onCleared()
         try {
             cpuSession.close()
@@ -656,6 +812,7 @@ class ORTImageViewModel(application: Application) : AndroidViewModel(application
         }
         idxList = newIdxList
         embeddingsList = newEmbeddingsList
+        idsSet.forEach { ocrTextById.remove(it) }
 
         viewModelScope.launch(Dispatchers.IO) {
             repository.deleteByIds(ids)

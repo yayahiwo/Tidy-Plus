@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">TIDY</string>
     <string name="search_hint_example">Search</string>
+    <string name="index_notification_channel">Local indexing</string>
+    <string name="index_notification_title">Updating local index</string>
+    <string name="index_notification_text">Indexing continues while TIDY is in the background.</string>
 </resources>

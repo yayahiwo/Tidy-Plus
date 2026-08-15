@@ -53,13 +53,13 @@ class IndexFragment : Fragment() {
     private var pendingAction: PendingAction? = null
     private var startAfterFolderSelection: Boolean = false
 
-    private val permissionsRequest: ActivityResultLauncher<String> = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted: Boolean ->
+    private val permissionsRequest: ActivityResultLauncher<Array<String>> = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
         val action = pendingAction
         pendingAction = null
 
-        if (!isGranted) {
+        if (!hasReadPermission()) {
             Toast.makeText(context, "The app requires storage permissions!", Toast.LENGTH_SHORT)
                 .show()
             return@registerForActivityResult
@@ -155,9 +155,8 @@ class IndexFragment : Fragment() {
 
     private fun ensurePermission(action: PendingAction) {
         pendingAction = action
-        val permission = requiredPermission()
-        val ctx = context ?: return
-        val granted = ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED
+        if (context == null) return
+        val granted = hasReadPermission()
         if (granted) {
             pendingAction = null
             when (action) {
@@ -166,14 +165,24 @@ class IndexFragment : Fragment() {
             }
             return
         }
-        permissionsRequest.launch(permission)
+        permissionsRequest.launch(requiredPermissions())
     }
 
-    private fun requiredPermission(): String {
-        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            android.Manifest.permission.READ_MEDIA_IMAGES
-        } else {
-            android.Manifest.permission.READ_EXTERNAL_STORAGE
+    private fun requiredPermissions(): Array<String> = when {
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            arrayOf(
+                android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU ->
+            arrayOf(android.Manifest.permission.READ_MEDIA_IMAGES)
+        else -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+    private fun hasReadPermission(): Boolean {
+        val ctx = context ?: return false
+        return requiredPermissions().any { permission ->
+            ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED
         }
     }
 
@@ -267,7 +276,6 @@ class IndexFragment : Fragment() {
             while (cursor.moveToNext()) {
                 val bucketId = cursor.getLong(idCol)
                 val bucketName = cursor.getString(nameCol) ?: "(Unnamed)"
-                if (bucketName == "Screenshots") continue
                 if (!bucketMap.containsKey(bucketId)) bucketMap[bucketId] = bucketName
             }
         }
